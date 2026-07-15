@@ -39,6 +39,12 @@ import { appendIdsBlock, factSheetText } from './factsheet.js';
 import { stripSchemaDescriptions, schemaHasStructure } from './schema-strip.js';
 import { bytesToBase64 } from './png.js';
 import { collapseHistory, HISTORY_SYNTHETIC_INTRO } from './history.js';
+import {
+  parseFetchSentinels,
+  planRefetchInjections,
+  refetchTagLine,
+  refetchSystemNote,
+} from './refetch.js';
 import type { GptHistoryOptions } from './openai-history.js';
 import { CACHE_CREATE_RATE, CACHE_READ_RATE } from './baseline.js';
 
@@ -132,6 +138,20 @@ export interface TransformOptions {
    *  for every block rendered to images. Off by default (entries inflate `info`;
    *  only a stateful harness can use them). */
   emitRecoverable?: boolean;
+  /** Model-driven recovery channel: tag every imaged live-region block with its
+   *  `rec_` id and honor `[[pxpipe:fetch rec_<id> lines A-B]]` sentinels written
+   *  by the model in prior assistant turns — the requested lines are appended as
+   *  a text block after the sentinel's turn. Stateless (a pure function of the
+   *  request body: clients re-send full history, so sentinel and original text
+   *  both arrive every turn) → injections are byte-stable and cache-friendly.
+   *  Anthropic path only. Default false. See src/core/refetch.ts. */
+  refetch?: boolean;
+  /** Max chars of recovered text per individual fetch. Default 4000. */
+  refetchMaxCharsPerFetch?: number;
+  /** Max recovered chars across all injections in one request, re-injections
+   *  included — the hard ceiling on recovered text riding in the live tail.
+   *  Newest sentinels are funded first. Default 24000. */
+  refetchMaxCharsPerRequest?: number;
 }
 
 const DEFAULTS: Required<TransformOptions> = {
@@ -158,6 +178,9 @@ const DEFAULTS: Required<TransformOptions> = {
   reflow: true,
   keepSharp: () => false,
   emitRecoverable: false,
+  refetch: false,
+  refetchMaxCharsPerFetch: 4000,
+  refetchMaxCharsPerRequest: 24_000,
   // GPT-only knobs; the Anthropic transform ignores them but Required<> needs them.
   collapseHistory: true,
   gptHistory: {},
@@ -583,6 +606,11 @@ export interface TransformInfo {
   keptSharpBlocks?: number;
   /** Imaged live-region blocks with original text + provenance, when `emitRecoverable`. */
   recoverable?: RecoverableBlock[];
+  /** Re-fetch channel (`refetch: true`): sentinels honored / denied this request. */
+  refetchHonored?: number;
+  refetchDenied?: number;
+  /** Recovered-content chars injected into the live tail this request (honored fetches only). */
+  refetchChars?: number;
   truncatedToolResults?: number;
   omittedChars?: number;
   /** History-collapse: messages collapsed into the synthetic prepended user message. */
@@ -820,6 +848,20 @@ async function recordRecoverable(
     text: entry.text,
     imageCount: entry.imageCount,
   });
+}
+
+/** Register an imaged block in the re-fetch channel map (`refetch: true`).
+ *  Same id scheme as `recordRecoverable` — the two features share ids, so a
+ *  harness using `emitRecoverable` and a model using `[[pxpipe:fetch]]` name
+ *  the same block identically. Returns the id, or undefined when off. */
+async function refetchRegister(
+  map: Map<string, string> | undefined,
+  entry: { kind: RecoverableBlock['kind']; toolUseId?: string; text: string },
+): Promise<string | undefined> {
+  if (!map) return undefined;
+  const id = 'rec_' + (await sha8(`${entry.kind}\u0000${entry.toolUseId ?? ''}\u0000${entry.text}`));
+  map.set(id, entry.text);
+  return id;
 }
 
 /** Hash the concatenated base64 of every image block on `messages[0]` (the synthetic
@@ -1786,6 +1828,9 @@ export async function transformRequest(
   // never be baked into a frozen history chunk. Fallback: if no user message
   // exists to carry it, keep it in system rather than drop content.
   const hasUserMsg = (req.messages ?? []).some((m) => m.role === 'user');
+  // Re-fetch channel: rec_ id → original text for every block imaged this
+  // request. Populated at each live-region imaging site; consumed by 5c.
+  const refetchMap: Map<string, string> | undefined = o.refetch ? new Map() : undefined;
   const volatileEnvParts: string[] = [];
   if (dynamicText) volatileEnvParts.push(dynamicText);
   if (envMarkdown) volatileEnvParts.push(envMarkdown);
@@ -1873,8 +1918,13 @@ export async function transformRequest(
               processedExisting.push(out as ImageBlock);
               info.imageBytes += approxBlockBytes(img);
             }
+            const reminderRecId = await refetchRegister(refetchMap, { kind: 'reminder', text: reminderRaw });
             const reminderFactSheet = factSheetText(reminderRaw);
-            if (reminderFactSheet) processedExisting.push({ type: 'text', text: reminderFactSheet });
+            const reminderTrailer = [
+              reminderFactSheet,
+              reminderRecId !== undefined ? refetchTagLine(reminderRecId, reminderRaw) : '',
+            ].filter(Boolean).join('\n');
+            if (reminderTrailer) processedExisting.push({ type: 'text', text: reminderTrailer });
             info.imagePixels = (info.imagePixels ?? 0) + pixels;
             info.reminderImgs = (info.reminderImgs ?? 0) + imgs.length;
             await recordRecoverable(info, o.emitRecoverable, {
@@ -1962,10 +2012,15 @@ export async function transformRequest(
                 for (const [cp, n] of dcp) {
                   droppedCodepoints.set(cp, (droppedCodepoints.get(cp) ?? 0) + n);
                 }
+                const trRecId = await refetchRegister(refetchMap, { kind: 'tool_result', toolUseId: tr.tool_use_id, text: innerRaw });
                 const trFactSheet = factSheetText(innerRaw);
+                const trTrailer = [
+                  trFactSheet,
+                  trRecId !== undefined ? refetchTagLine(trRecId, innerRaw) : '',
+                ].filter(Boolean).join('\n');
                 rewritten.push({
                   ...tr,
-                  content: trFactSheet ? [...imgs, { type: 'text' as const, text: trFactSheet }] : imgs,
+                  content: trTrailer ? [...imgs, { type: 'text' as const, text: trTrailer }] : imgs,
                 });
                 changed = true;
                 bumpBucket(info, toolResultBucket(classifyContent(inner)), innerRaw.length);
@@ -2023,8 +2078,13 @@ export async function transformRequest(
                   newInner.push(out as ImageBlock);
                   info.imageBytes += approxBlockBytes(img);
                 }
+                const partRecId = await refetchRegister(refetchMap, { kind: 'tool_result_part', toolUseId: tr.tool_use_id, text: innerTextRaw });
                 const partFactSheet = factSheetText(innerTextRaw);
-                if (partFactSheet) newInner.push({ type: 'text', text: partFactSheet });
+                const partTrailer = [
+                  partFactSheet,
+                  partRecId !== undefined ? refetchTagLine(partRecId, innerTextRaw) : '',
+                ].filter(Boolean).join('\n');
+                if (partTrailer) newInner.push({ type: 'text', text: partTrailer });
                 info.imagePixels = (info.imagePixels ?? 0) + pixels;
                 info.toolResultImgs = (info.toolResultImgs ?? 0) + imgs.length;
                 info.imageCount += imgs.length;
@@ -2061,6 +2121,42 @@ export async function transformRequest(
   }
 
   if (toolsRewritten) req.tools = toolsRewritten;
+
+  // 5c. Re-fetch channel (`refetch: true`): honor [[pxpipe:fetch …]] sentinels
+  //     the model wrote on previous turns. Runs after 5a/5b so `refetchMap`
+  //     holds every block imaged this request, and BEFORE history collapse (6)
+  //     so injected text ages into the collapse like any other live-tail
+  //     content — that aging is what self-limits accumulation.
+  if (refetchMap) {
+    const budgets = {
+      maxCharsPerFetch: o.refetchMaxCharsPerFetch,
+      maxCharsPerRequest: o.refetchMaxCharsPerRequest,
+    };
+    const sentinels = parseFetchSentinels(req.messages ?? []);
+    if (sentinels.length > 0) {
+      for (const inj of planRefetchInjections(sentinels, refetchMap, budgets)) {
+        const m = req.messages![inj.targetUserIndex]!;
+        const blocks: ContentBlock[] = Array.isArray(m.content)
+          ? m.content
+          : [{ type: 'text' as const, text: m.content }];
+        blocks.push({ type: 'text' as const, text: inj.blockText });
+        m.content = blocks;
+        if (inj.honored) {
+          info.refetchHonored = (info.refetchHonored ?? 0) + 1;
+          info.refetchChars = (info.refetchChars ?? 0) + inj.injectedChars;
+        } else {
+          info.refetchDenied = (info.refetchDenied ?? 0) + 1;
+        }
+      }
+    }
+    // Protocol note at the END of the system field — after any client
+    // cache_control breakpoint, so the cached system prefix is unperturbed.
+    // Constant per config → byte-stable turn-over-turn.
+    const note: TextBlock = { type: 'text', text: refetchSystemNote(budgets) };
+    if (req.system === undefined) req.system = [note];
+    else if (typeof req.system === 'string') req.system = [{ type: 'text', text: req.system }, note];
+    else req.system = [...req.system, note];
+  }
 
   // 6. History-image compression (always runs after per-message rewrites).
   // History is single-col dense; use slab cpt unless host pinned charsPerToken.
